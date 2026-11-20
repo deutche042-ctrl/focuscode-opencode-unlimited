@@ -50,9 +50,18 @@ const DESCRIPTION = 240
  */
 export function embed(input: { head?: string; cwd?: string } = {}) {
   // electron-vite loads its config, which calls this, in Node, so this cannot use Bun's shell.
-  const git = (...args: string[]) => execFileSync("git", args, { cwd: input.cwd, encoding: "utf8" })
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: input.cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
 
-  const sha = git("rev-parse", input.head ?? process.env.GITHUB_SHA ?? "HEAD").trim()
+  const sha = (() => {
+    try {
+      return git("rev-parse", input.head ?? process.env.GITHUB_SHA ?? "HEAD").trim()
+    } catch {
+      return ""
+    }
+  })()
+
+  if (!sha) return { sha, commits: [] as string[], notes: [] as BetaNote[] }
 
   const log = git(
     "log",

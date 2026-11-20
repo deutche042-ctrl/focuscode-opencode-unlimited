@@ -54,6 +54,9 @@ rem The production channel is what names the app "FocusCode" and gives it the pr
 set "OPENCODE_CHANNEL=prod"
 
 echo [1/4] Installing dependencies...
+rem src has no .git of its own, so the root package's "prepare": "husky" hook has nothing
+rem to install into and can abort the whole install. HUSKY=0 makes it skip instead of fail.
+set "HUSKY=0"
 call bun install
 if errorlevel 1 goto fail
 
