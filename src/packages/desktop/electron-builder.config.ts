@@ -264,7 +264,10 @@ export function getConfig() {
         dmg: { icon: "resources/icons/icon.icns" },
         publish: {
           provider: "generic",
-          url: "https://opencode.ai/update/api/latest/desktop/opencode/",
+          // GitLab releases host the installer, blockmap and feed. The permalink always resolves to the
+          // newest release; push.bat writes absolute package URLs into latest.yml so a release published
+          // mid-download can never swap the installer under a client.
+          url: "https://gitlab.com/focuscoderr-group/focuscode/-/releases/permalink/latest/downloads/",
           channel: "latest",
         },
         deb: { fpm: [metainfoFpm(appId), legacyDesktopEntryFpm] },

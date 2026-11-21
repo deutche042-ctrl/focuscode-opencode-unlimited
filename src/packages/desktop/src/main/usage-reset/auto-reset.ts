@@ -1,6 +1,6 @@
 export * as UsageAutoReset from "./auto-reset"
 
-import { closeSync, existsSync, openSync, readSync, readdirSync, statSync } from "node:fs"
+import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { app } from "electron"
@@ -25,6 +25,30 @@ let resetting = false
 
 let retryAt = 0
 
+// The reset script writes this when it rotated but free usage stayed limited. It lives on disk because
+// the app that learns about it is the relaunched one; the marker is read once and removed.
+let failedResetAt: number | undefined
+
+function failedReset() {
+  if (failedResetAt !== undefined) return failedResetAt
+
+  const file = join(
+    process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"),
+    "opencode",
+    "focuscode-usage-reset",
+  )
+
+  try {
+    const value = Number(readFileSync(file, "utf8").trim())
+    rmSync(file, { force: true })
+    failedResetAt = Number.isFinite(value) ? value : 0
+  } catch {
+    failedResetAt = 0
+  }
+
+  return failedResetAt
+}
+
 export function enabled() {
   return getStore().get(USAGE_AUTO_RESET_KEY) === true
 }
@@ -42,6 +66,10 @@ export function armAutoContinue() {
 }
 
 export function autoContinueAt() {
+  const failed = failedReset()
+
+  if (failed && Date.now() - failed < cooldown) return 0
+
   const at = getStore().get(USAGE_AUTO_CONTINUE_KEY)
   return typeof at === "number" && Number.isFinite(at) ? at : 0
 }
@@ -52,6 +80,16 @@ export function clearAutoContinue() {
 
 
 export function start() {
+  const failed = failedReset()
+
+  // The last reset already closed the app once. Resuming the interrupted prompt on an address that is
+  // still limited would fail again and arm another reset, so stay stopped until the window can move.
+  if (failed && Date.now() - failed < cooldown) {
+    clearAutoContinue()
+    retryAt = Math.max(retryAt, failed + cooldown)
+    console.warn("the last usage reset could not restore free usage", { failed })
+  }
+
   const timer = setInterval(tick, poll)
   timer.unref()
 

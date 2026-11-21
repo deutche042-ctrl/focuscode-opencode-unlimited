@@ -1,7 +1,7 @@
 export * as UsageReset from "./index"
 
 import { execFile, spawn } from "node:child_process"
-import { existsSync, writeFileSync } from "node:fs"
+import { existsSync, readdirSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { promisify } from "node:util"
@@ -52,7 +52,14 @@ export async function resetUsage(options: { automatic?: boolean } = {}): Promise
   if (cli && (await isManaged(cli))) return { status: "failed", reason: "managed" }
 
   try {
-    openConsole(cli, await restartCommand(), cli ? await proxyPort(cli) : undefined, options.automatic === true, !cli)
+    openConsole(
+      cli,
+      probeCli(),
+      await restartCommand(),
+      cli ? await proxyPort(cli) : undefined,
+      options.automatic === true,
+      !cli,
+    )
   } catch (error) {
     return {
       status: "failed",
@@ -114,13 +121,20 @@ async function proxyPort(cli: string) {
   return 40000
 }
 
-function openConsole(cli: string | undefined, restart: RestartCommand, port: number | undefined, automatic: boolean, needsInstall: boolean) {
+function openConsole(
+  cli: string | undefined,
+  probe: string | undefined,
+  restart: RestartCommand,
+  port: number | undefined,
+  automatic: boolean,
+  needsInstall: boolean,
+) {
   const script = join(tmpdir(), `focuscode-usage-reset-${process.pid}.ps1`)
 
   
   writeFileSync(
     script,
-    `\uFEFF${consoleScript({ cli, restart, port, automatic, needsInstall, pid: process.pid })}`,
+    `\uFEFF${consoleScript({ cli, probe, restart, port, automatic, needsInstall, pid: process.pid })}`,
     "utf8",
   )
 
@@ -144,6 +158,24 @@ function openConsole(cli: string | undefined, restart: RestartCommand, port: num
     stdio: "ignore",
     windowsHide: automatic,
   }).unref()
+}
+
+// The verifier is the same executable the app runs, staged under userData by DesktopCli. The newest
+// stage wins; a development build without a staged CLI returns undefined and keeps the old behaviour.
+function probeCli() {
+  const root = join(app.getPath("userData"), "cli")
+
+  if (!existsSync(root)) return undefined
+
+  const staged = readdirSync(root, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .flatMap((entry) => {
+      const binary = join(root, entry.name, "opencode-cli.exe")
+      return existsSync(binary) ? [{ binary, mtime: statSync(binary).mtimeMs }] : []
+    })
+    .sort((a, b) => b.mtime - a.mtime)
+
+  return staged[0]?.binary
 }
 
 

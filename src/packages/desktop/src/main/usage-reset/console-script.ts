@@ -7,6 +7,8 @@ export type RestartCommand = {
 
 export type ConsoleScriptOptions = {
   cli: string | undefined
+  /** A real OpenCode executable used to check whether free usage actually works again. */
+  probe: string | undefined
   restart: RestartCommand
   port: number | undefined
   automatic: boolean
@@ -69,11 +71,19 @@ $cli = ${ps(options.cli ?? "")}
 $needsInstall = ${options.needsInstall ? "$true" : "$false"}
 $appPid = ${options.pid}
 $proxy = ${ps(options.port !== undefined ? `http://127.0.0.1:${options.port}` : "")}
+$warpProxy = $proxy
 $proxied = $false
 $automatic = ${options.automatic ? "$true" : "$false"}
 $restartExe = ${ps(options.restart.executable)}
 $restartArgs = ${ps(argumentList)}
 $restartCwd = ${ps(options.restart.directory)}
+$probeCli = ${ps(options.probe ?? "")}
+
+$stateRoot = $env:XDG_STATE_HOME
+if (-not $stateRoot) {
+  $stateRoot = Join-Path $env:USERPROFILE '.local\\state'
+}
+$resetMarker = Join-Path (Join-Path $stateRoot 'opencode') 'focuscode-usage-reset'
 
 # The automatic window is created hidden, so the transcript is the only visible record for
 # reviewing overnight resets; a manual run keeps its console instead.
@@ -141,6 +151,107 @@ function TraceTor {
     Where-Object { $_ -match '^ip=' } |
     ForEach-Object { $_.Substring(3).Trim() } |
     Select-Object -First 1
+}
+
+# Free usage is what actually matters, and the address is only a proxy for it: the gateway still answers
+# "free usage limit" on some fresh exits, so a changed address alone is not a reset. This asks a real
+# client, in an isolated data directory, whether the model answers; the app is then relaunched only on
+# an address where it will work. Raw HTTP probes are not a substitute: they disagree with real clients.
+function TestUsage {
+  if (-not $probeCli -or -not (Test-Path -LiteralPath $probeCli -PathType Leaf)) {
+    return $null
+  }
+
+  $root = Join-Path $env:TEMP 'focuscode-usage-probe'
+
+  foreach ($directory in @('data', 'config', 'state', 'cache')) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $root $directory) | Out-Null
+  }
+
+  $saved = @{
+    XDG_DATA_HOME = $env:XDG_DATA_HOME
+    XDG_CONFIG_HOME = $env:XDG_CONFIG_HOME
+    XDG_STATE_HOME = $env:XDG_STATE_HOME
+    XDG_CACHE_HOME = $env:XDG_CACHE_HOME
+  }
+
+  $env:XDG_DATA_HOME = Join-Path $root 'data'
+  $env:XDG_CONFIG_HOME = Join-Path $root 'config'
+  $env:XDG_STATE_HOME = Join-Path $root 'state'
+  $env:XDG_CACHE_HOME = Join-Path $root 'cache'
+
+  try {
+    # Bounded on purpose: a wedged CLI must not keep the app closed while the window sits here.
+    # ProcessStartInfo rather than Start-Process because redirection loses ExitCode there.
+    $start = New-Object System.Diagnostics.ProcessStartInfo
+    $start.FileName = $probeCli
+    $start.Arguments = 'run --standalone --model opencode/deepseek-v4.1-flash-free "Reply with exactly FC_OK and nothing else."'
+    $start.WorkingDirectory = $root
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $start
+    $null = $process.Start()
+
+    $stdout = $process.StandardOutput.ReadToEndAsync()
+    $stderr = $process.StandardError.ReadToEndAsync()
+
+    if (-not $process.WaitForExit(45000)) {
+      try { $process.Kill() } catch {}
+      return $null
+    }
+
+    $code = $process.ExitCode
+    $text = $stdout.Result + [Environment]::NewLine + $stderr.Result
+  } catch {
+    return $null
+  } finally {
+    foreach ($name in $saved.Keys) {
+      if ($saved[$name]) {
+        Set-Item -Path ('Env:' + $name) -Value $saved[$name]
+      } else {
+        Remove-Item -Path ('Env:' + $name) -ErrorAction SilentlyContinue
+      }
+    }
+  }
+
+  if ($text -match 'Free usage limit|FreeUsageLimitError|free usage limit') {
+    return $false
+  }
+
+  if ($code -eq 0 -and $text -match 'FC_OK') {
+    return $true
+  }
+
+  return $null
+}
+
+# Two clean answers, not one: an exit on the edge of a window can answer a single request and then
+# refuse the next. Limited answers in between do not erase the successes. An unverifiable probe returns
+# null so the caller keeps the old address-change-only behaviour instead of burning registrations.
+function ConfirmUsage {
+  $successes = 0
+
+  for ($attempt = 1; $attempt -le 3; $attempt++) {
+    $result = TestUsage
+
+    if ($result -eq $null) {
+      return $null
+    }
+
+    if ($result) {
+      $successes = $successes + 1
+      if ($successes -ge 2) { return $true }
+      continue
+    }
+
+    if ($successes -eq 0) { Step 'free usage is still limited here...' }
+  }
+
+  return $false
 }
 
 # Finds a tor.exe: PATH first, then the expert bundle and Tor Browser installs.
@@ -269,12 +380,6 @@ function ClearAuth {
     }
   }
 
-  $stateRoot = $env:XDG_STATE_HOME
-
-  if (-not $stateRoot) {
-    $stateRoot = Join-Path $env:USERPROFILE '.local\\state'
-  }
-
   $state = Join-Path $stateRoot 'opencode'
   New-Item -ItemType Directory -Force -Path $state | Out-Null
 
@@ -283,6 +388,8 @@ function ClearAuth {
 }
 
 $failure = $null
+$success = $false
+$verified = $false
 $warpDone = $false
 $refusals = 0
 $sameIp = 0
@@ -311,84 +418,118 @@ try {
   $before = $null
   try { $before = TraceIp } catch {}
 
-  Step 'looking for the WARP client...'
-
-  if (-not $cli) {
-    $cli = WarpCli
+  if ($proxied -and $proxy) {
+    $env:HTTPS_PROXY = $proxy
+    $env:HTTP_PROXY = $proxy
+    $env:FOCUSCODE_PROXY = $proxy
   }
 
-  if (-not $cli -and $needsInstall) {
-    try {
-      $cli = InstallWarp
-      Ok ("WARP installed at " + $cli)
-    } catch {
-      Bad ("WARP install failed: " + $_.Exception.Message)
+  # The old engine held long-lived connections that can keep answering after the address has run out of
+  # free usage. A fresh client is what the relaunched app will be, so check before touching the tunnel.
+  if ($probeCli) {
+    Step 'checking whether free usage still works on the current address...'
+
+    $current = ConfirmUsage
+
+    if ($current -eq $true) {
+      $success = $true
+      $verified = $true
+      $warpDone = $true
+      Ok 'free usage works here, so the address stays.'
+    } elseif ($current -eq $false) {
+      Step 'this address is rate-limited; looking for a fresh one...'
+    } else {
+      Step 'could not check free usage; changing the address as before...'
     }
   }
 
-  if (-not $cli) {
-    throw 'no warp client is available.'
-  }
+  if (-not $verified) {
+    Step 'looking for the WARP client...'
 
-  Step 'asking Cloudflare for a fresh registration...'
-
-  for ($attempt = 1; $attempt -le 4; $attempt++) {
-    if ($attempt -gt 1) {
-      $backoff = [int](5 * [Math]::Pow(2, $attempt - 2) + (Get-Random -Minimum 0 -Maximum 4))
-      Step "attempt $attempt of 4: waiting $backoff seconds for the rate-limit window..."
-
-      Start-Sleep -Seconds $backoff
+    if (-not $cli) {
+      $cli = WarpCli
     }
 
-    & $cli --accept-tos --no-ansi disconnect | Out-Null
-    if ($LASTEXITCODE -ne 0) { Step 'already disconnected.' }
-
-    & $cli --accept-tos --no-ansi registration delete | Out-Null
-    if ($LASTEXITCODE -ne 0) { Step 'no old registration to delete; continuing.' }
-
-    & $cli --accept-tos --no-ansi registration new | Out-Null
-
-    if ($LASTEXITCODE -ne 0) {
-      Start-Sleep -Seconds 8
-      & $cli --accept-tos --no-ansi registration new | Out-Null
-    }
-
-    if ($LASTEXITCODE -ne 0) {
-      $failure = 'WARP refused the new registration (Cloudflare often rate-limits these after a few resets).'
-      $refusals = $refusals + 1
-      if ($refusals -ge 2) { break }
-
-      continue
-    }
-
-    $refusals = 0
-
-    & $cli --accept-tos --no-ansi connect | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-      Start-Sleep -Seconds 3
-      & $cli --accept-tos --no-ansi connect | Out-Null
-    }
-
-    if ($LASTEXITCODE -ne 0) { throw 'WARP refused to connect.' }
-
-    Step 'waiting for the new address...'
-
-    $after = $null
-    $deadline = (Get-Date).AddSeconds(25)
-
-    while ((Get-Date) -lt $deadline) {
+    if (-not $cli -and $needsInstall) {
       try {
-        $ip = TraceIp
-        if ($ip -and $ip -ne $before) {
-          $after = $ip
-          break
-        }
-      } catch {}
-
-      Start-Sleep -Milliseconds 500
+        $cli = InstallWarp
+        Ok ("WARP installed at " + $cli)
+      } catch {
+        Bad ("WARP install failed: " + $_.Exception.Message)
+      }
     }
 
-    if ($after) {
+    if (-not $cli) {
+      throw 'no warp client is available.'
+    }
+
+    Step 'asking Cloudflare for a fresh registration...'
+
+    for ($attempt = 1; $attempt -le 4; $attempt++) {
+      if ($attempt -gt 1) {
+        $backoff = [int](4 * [Math]::Pow(2, $attempt - 2) + (Get-Random -Minimum 0 -Maximum 4))
+        Step "attempt $attempt of 4: waiting $backoff seconds for the rate-limit window..."
+
+        Start-Sleep -Seconds $backoff
+      }
+
+      & $cli --accept-tos --no-ansi disconnect | Out-Null
+      if ($LASTEXITCODE -ne 0) { Step 'already disconnected.' }
+
+      & $cli --accept-tos --no-ansi registration delete | Out-Null
+      if ($LASTEXITCODE -ne 0) { Step 'no old registration to delete; continuing.' }
+
+      & $cli --accept-tos --no-ansi registration new | Out-Null
+
+      if ($LASTEXITCODE -ne 0) {
+        Start-Sleep -Seconds 8
+        & $cli --accept-tos --no-ansi registration new | Out-Null
+      }
+
+      if ($LASTEXITCODE -ne 0) {
+        $failure = 'WARP refused the new registration (Cloudflare often rate-limits these after a few resets).'
+        $refusals = $refusals + 1
+        if ($refusals -ge 2) { break }
+
+        continue
+      }
+
+      $refusals = 0
+
+      & $cli --accept-tos --no-ansi connect | Out-Null
+      if ($LASTEXITCODE -ne 0) {
+        Start-Sleep -Seconds 3
+        & $cli --accept-tos --no-ansi connect | Out-Null
+      }
+
+      if ($LASTEXITCODE -ne 0) { throw 'WARP refused to connect.' }
+
+      Step 'waiting for the new address...'
+
+      $after = $null
+      $deadline = (Get-Date).AddSeconds(25)
+
+      while ((Get-Date) -lt $deadline) {
+        try {
+          $ip = TraceIp
+          if ($ip -and $ip -ne $before) {
+            $after = $ip
+            break
+          }
+        } catch {}
+
+        Start-Sleep -Milliseconds 500
+      }
+
+      if (-not $after) {
+        $failure = 'WARP connected, but the address did not change in time.'
+        $sameIp = $sameIp + 1
+        if ($sameIp -ge 2) { break }
+        continue
+      }
+
+      $failure = $null
+
       Write-Host ''
 
       if ($before) {
@@ -397,15 +538,35 @@ try {
         Ok "new ip: $after"
       }
 
-      Ok 'done. back to vibecoding.'
+      $before = $after
 
-      $warpDone = $true
-      break
+      # No probe means no way to tell a real reset from a merely different, still-limited address.
+      if (-not $probeCli) {
+        $success = $true
+        $warpDone = $true
+        break
+      }
+
+      Step 'checking free usage on the new address...'
+      $result = ConfirmUsage
+
+      if ($result -eq $true) {
+        $success = $true
+        $verified = $true
+        $warpDone = $true
+        Ok 'free usage works on this address.'
+        break
+      }
+
+      if ($result -eq $null) {
+        $success = $true
+        $warpDone = $true
+        break
+      }
+
+      $failure = 'every new address was still rate-limited.'
+      Step 'still rate-limited; rotating again...'
     }
-
-    $failure = 'WARP connected, but the address did not change in time.'
-    $sameIp = $sameIp + 1
-    if ($sameIp -ge 2) { break }
   }
 } catch {
   $failure = $_.Exception.Message
@@ -417,7 +578,8 @@ try {
 # stops the engine bridge.
 if (-not $warpDone) {
   Write-Host ''
-  Bad $failure
+
+  if ($failure) { Bad $failure }
 
   Step 'warp was stuck, so a tor exit takes over the ip change...'
 
@@ -459,10 +621,39 @@ if (-not $warpDone) {
       if ($after) {
         $viaTor = $true
         $failure = $null
+        $proxy = $torProxy
+        $proxied = $true
 
         Write-Host ''
         Ok "new ip: $after (via tor)"
-        Ok 'done. back to vibecoding.'
+
+        $env:HTTPS_PROXY = $torProxy
+        $env:HTTP_PROXY = $torProxy
+        $env:FOCUSCODE_PROXY = $torProxy
+
+        if ($probeCli) {
+          Step 'checking free usage through tor...'
+          $result = ConfirmUsage
+
+          if ($result -eq $true) {
+            $success = $true
+            $verified = $true
+            Ok 'free usage works through tor.'
+          } elseif ($result -eq $false) {
+            # Tor did not help either, so release it instead of leaving the app on a slow, still-limited
+            # exit. The tunnel reconnect below puts the machine back on its normal route.
+            $failure = 'the tor exit is rate-limited too.'
+            Bad 'the tor exit is rate-limited too.'
+            KillOldTor
+            $viaTor = $false
+            $proxy = $warpProxy
+            $proxied = [bool]$warpProxy
+          } else {
+            $success = $true
+          }
+        } else {
+          $success = $true
+        }
       } else {
         KillOldTor
 
@@ -490,6 +681,29 @@ if (-not $warpDone) {
       }
     }
   }
+}
+
+# A reset that could not find a usable address must not read as a success: the relaunched app would
+# fail again, and the auto-continue it armed before quitting would start the reset over. The marker is
+# consumed by the next start, which suppresses that resume and holds off the next automatic reset.
+if ($probeCli) {
+  $markerDirectory = Join-Path $stateRoot 'opencode'
+  New-Item -ItemType Directory -Force -Path $markerDirectory | Out-Null
+
+  if ($success) {
+    Remove-Item -LiteralPath $resetMarker -Force -ErrorAction SilentlyContinue
+  } else {
+    $milliseconds = [int64]((Get-Date).ToUniversalTime() - [datetime]'1970-01-01T00:00:00Z').TotalMilliseconds
+    Set-Content -LiteralPath $resetMarker -Value ([string]$milliseconds) -NoNewline -Force
+    Write-Host ''
+    Bad 'free usage could not be restored on any available address.'
+    Write-Host ' FocusCode restarts anyway; the interrupted prompt stays stopped so it cannot loop.' -ForegroundColor DarkGray
+    Write-Host ' Try again in a few minutes - the free window moves between exits.' -ForegroundColor DarkGray
+  }
+}
+
+if ($success) {
+  Ok 'done. back to vibecoding.'
 }
 
 Write-Host ''
@@ -570,7 +784,7 @@ if ($automatic) {
 
 Start-Sleep -Seconds $settleSeconds
 
-if ($failure) { exit 1 }
+if ($failure -or ($probeCli -and -not $success)) { exit 1 }
 exit 0
 `
 }
