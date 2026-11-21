@@ -295,13 +295,19 @@ export function createActiveSessionRegion(input: {
   }
 
   // A limit failure that met an automatic reset has no engine retry timer to lean on; this
-  // region replay its prompt once the history is populated after the relaunch.
+  // region continues its turn once the history is populated after the relaunch.
   createEffect(() => {
     const messages = input.session.history.messages()
 
     if (messages.length === 0) return
 
-    void attemptUsageAutoContinue({ platform, session: input.session, data })
+    void attemptUsageAutoContinue({
+      platform,
+      session: input.session,
+      description: language.t("usageAutoContinue.resumed.title"),
+      resume: ({ sessionID, text, description }) =>
+        server.api.session.synthetic({ sessionID, text, description }).then(() => undefined),
+    })
   })
 
   const pendingSteer: TimelinePendingActions = {

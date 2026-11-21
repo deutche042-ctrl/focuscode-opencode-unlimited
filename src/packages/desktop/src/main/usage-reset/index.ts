@@ -124,21 +124,25 @@ function openConsole(cli: string | undefined, restart: RestartCommand, port: num
     "utf8",
   )
 
-  const argv = ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script]
+  const argv = [
+    "-NoLogo",
+    "-NoProfile",
+    "-ExecutionPolicy",
+    "Bypass",
+    ...(automatic ? ["-WindowStyle", "Hidden"] : []),
+    "-File",
+    script,
+  ]
 
-  if (automatic) {
-    // Unattended run: CREATE_NO_WINDOW instead of a `start` console, so an overnight reset
-    // leaves nothing floating around to block later windows. The in-script relaunch uses its
-    // own cmd start relay, which detaches the app from this process set before it exits.
-    spawn("powershell.exe", argv, { cwd: process.cwd(), detached: true, stdio: "ignore", windowsHide: true }).unref()
-    return
-  }
-
+  // Both shapes go through the cmd start relay. Spawning powershell.exe directly with
+  // `detached: true` gives it DETACHED_PROCESS and no console, and the console host then exits
+  // with code 0 without running a single line of the script: FocusCode quit and never came back.
+  // `start` gives the reset its own console, and the automatic shape hides that console.
   spawn("cmd.exe", ["/c", "start", "", "powershell.exe", ...argv], {
     cwd: process.cwd(),
     detached: true,
     stdio: "ignore",
-    windowsHide: false,
+    windowsHide: automatic,
   }).unref()
 }
 

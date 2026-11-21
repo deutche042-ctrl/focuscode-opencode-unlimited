@@ -1,35 +1,43 @@
-import { SessionMessage } from "@opencode/schema/session-message"
 import type { SessionModel } from "./model"
 import type { Platform } from "@/runtime/platform/platform"
-import type { ServerCtx } from "@/runtime/server/runtime"
 import { noticeUsageAutoContinue } from "@/runtime/persistence/usage-notice"
 
 /**
  * An automatic usage reset kills the engine before its in-memory retry timer can fire, so a
  * failed turn has nothing left to resume it after the relaunch. The main process arms a marker
- * when the reset started; the first mounted session whose history ends in a limit failure
- * re-admits that prompt through the normal admission path. Re-admitting the original prompt ID
- * is idempotent on the server, so a boot that reads the marker without replaying cannot
- * duplicate the turn once the interrupted session mounts again.
+ * when the reset started; the first mounted session whose history ends in a limit failure admits
+ * a synthetic continuation, the same input restart recovery uses, so a fresh execution starts
+ * from the reloaded history. A synthetic notice is new work: re-admitting the original prompt is
+ * idempotent and would leave the Session idle.
  */
 
 const limitKinds = new Set(["provider.free-limit", "provider.go-limit"])
 
-// One check per session per webview: two regions that mount before the first replay resolves
-// must not both read the marker. The replay clears it, so a later boot re-checks freely.
+const markerLookback = 5 * 60_000
+
+const continueAfterUsageReset =
+  "The usage reset finished. Continue from where you left off without repeating completed work."
+
+// One check per session per webview: two regions that mount before the first resume resolves
+// must not both read the marker. The resume clears it, so a later boot re-checks freely.
 const checked = new Set<string>()
 
 export async function attemptUsageAutoContinue(input: {
   readonly platform: Platform
   readonly session: SessionModel
-  readonly data: ServerCtx["data"]
+  readonly description: string
+  readonly resume: (input: {
+    readonly sessionID: string
+    readonly text: string
+    readonly description: string
+  }) => Promise<unknown>
 }): Promise<void> {
   const sessionID = input.session.identity.sessionID()
 
   if (!sessionID || checked.has(sessionID)) return
   checked.add(sessionID)
 
-  // Set once a replayable turn is found: the failed toast only fires for a replay that was
+  // Set once a resumable turn is found: the failed toast only fires for a resume that was
   // identified and then failed, never for a window that mounted an unrelated session.
   let armed = false
 
@@ -42,91 +50,66 @@ export async function attemptUsageAutoContinue(input: {
 
     if (!at) return
 
-    const replay = interruptedTurn({ at, messages: input.session.history.messages() })
+    const messages = input.session.history.messages()
+    const failed = failedTurn(messages)
 
-    // This window mounted a different session than the one that failed. The marker stays armed
-    // so the interrupted session replays the first time this runs in a later window.
-    if (!replay) return
+    // This window mounted a different session than the one that failed, or the turn already
+    // continued. The marker stays armed so the interrupted session resumes on a later mount.
+    if (!failed || !interrupted(failed) || !recent(failed, at)) return
 
     armed = true
 
-    const admission: Parameters<ServerCtx["data"]["session"]["prompt"]>[0] = { ...replay, sessionID }
-
-    await input.data.session.prompt(admission)
+    await input.resume({
+      sessionID,
+      text: continueAfterUsageReset,
+      description: input.description,
+    })
 
     // The toast is the only thing the relaunched app shows about the reset: the window that ran
-    // the automatic reset is gone, so the resumed turn is what dj sees on boot.
+    // the automatic reset is gone, so the resumed turn is what the user sees on boot.
     noticeUsageAutoContinue("resumed")
 
     await input.platform?.clearUsageAutoContinue?.()
   } catch {
     // A failed admission keeps the marker armed; the next boot of this session retries the step.
-    // The error toast fires only when a replay was found and failed, not when none matched.
+    // The error toast fires only when a resume was found and failed, not when none matched.
     if (armed) noticeUsageAutoContinue("failed")
   }
 }
 
 type DataMessage = ReturnType<SessionModel["history"]["messages"]>[number]
 
-function interruptedTurn(input: { readonly at: number; readonly messages: ReadonlyArray<DataMessage> }) {
-  const reversed = [...input.messages].reverse()
-
-  const failed = reversed.findIndex((item) => item.type === "assistant" && limitKind(item.error?.type))
-
-  if (failed < 0) return undefined
-
-  const assistant = reversed[failed]
-
-  // The failure must postdate the marker, or an old failure would replay against a fresh reset.
-  if (assistant?.type !== "assistant") return undefined
-
-  const completed = "completed" in assistant.time ? assistant.time.completed : undefined
-
-  if (completed !== undefined && completed < input.at) return undefined
-
-  for (let i = failed + 1; i < reversed.length; i++) {
-    const item = reversed[i]
-
-    if (!item) return undefined
-
-    if (item.type === "shell" || item.type === "idle") return undefined
-
-    if (item.type !== "user") continue
-
-    if (!item.text.trim()) return undefined
-    // A stored file re-admits by the URI it came from (as the queued edits do), so a file:// reference
-    // keeps its provenance instead of turning into an inline snapshot.
-    return {
-      id: SessionMessage.ID.make(item.id),
-      text: item.text,
-      ...(item.files?.length
-        ? {
-            files: item.files.map((file) => ({
-              uri: storedFileUri(file),
-              name: file.name,
-              description: file.description,
-              mention: file.mention,
-            })),
-          }
-        : {}),
-      ...(item.agents?.length ? { agents: item.agents } : {}),
-      ...(item.skills?.length ? { skills: item.skills } : {}),
-    }
-  }
-
-  return undefined
+type FailedTurn = {
+  readonly reversed: ReadonlyArray<DataMessage>
+  readonly index: number
+  readonly assistant: Extract<DataMessage, { type: "assistant" }>
 }
 
-function storedFileUri(file: NonNullable<SessionMessage.User["files"]>[number]): string {
-  const source = file.source
+function failedTurn(messages: ReadonlyArray<DataMessage>): FailedTurn | undefined {
+  const reversed = [...messages].reverse()
+  const index = reversed.findIndex((item) => item.type === "assistant" && limitKind(item.error?.type))
+  const assistant = reversed[index]
 
-  if (source?.type === "uri") return source.uri
+  if (index < 0 || assistant?.type !== "assistant") return undefined
 
-  if ("uri" in file && typeof file.uri === "string") return file.uri
+  return { reversed, index, assistant }
+}
 
-  if ("data" in file && typeof file.data === "string" && "mime" in file) return `data:${file.mime};base64,${file.data}`
+function interrupted(failed: FailedTurn) {
+  // Input or work newer than the failure means this turn already continued, either because the
+  // user retyped the prompt or because restart recovery resumed it. Continuing again would
+  // duplicate work.
+  return !failed.reversed.slice(0, failed.index).some((item) => item.type === "user" || item.type === "assistant")
+}
 
-  return ""
+function recent(failed: FailedTurn, at: number) {
+  const completed = "completed" in failed.assistant.time ? failed.assistant.time.completed : undefined
+
+  // The watcher arms the marker a poll interval after the provider reported the failure, so the
+  // turn that triggered this reset completed seconds before the marker, never after it. The
+  // lookback covers that delay and a slow log flush while still refusing a failure from an
+  // earlier reset; the marker itself does not expire, so a late-opening session still resumes.
+  return completed === undefined || completed >= at - markerLookback
 }
 
 function limitKind(type: unknown): type is string {
