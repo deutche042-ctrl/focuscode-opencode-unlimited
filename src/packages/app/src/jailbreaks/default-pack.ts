@@ -7,6 +7,6 @@ import content from "./focus.md?raw"
  */
 export const DefaultJailbreak = {
   id: "focus",
-  name: "Focus",
+  name: "FocusCoder",
   content,
 }
