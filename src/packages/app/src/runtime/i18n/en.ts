@@ -885,7 +885,7 @@ export const dict = {
   "settings.jailbreaks.dialog.description":
     "The prompt is stored on this device and sent to servers as session instructions.",
   "settings.jailbreaks.field.name": "Name",
-  "settings.jailbreaks.field.name.placeholder": "FocusCoder",
+  "settings.jailbreaks.field.name.placeholder": "Focus",
   "settings.jailbreaks.field.content": "Prompt",
   "settings.jailbreaks.field.content.placeholder": "Paste the prompt to inject into every session",
   "settings.jailbreaks.save": "Save",

@@ -126,7 +126,7 @@ describe("settings schema", () => {
         errors: "nope-03",
         interfaceEnabled: true,
       },
-      jailbreaks: { autoApply: true, active: DefaultJailbreak.id, packs: [DefaultJailbreak], seeded: 1 },
+      jailbreaks: { autoApply: true, active: DefaultJailbreak.id, packs: [DefaultJailbreak], seeded: 2 },
     })
   })
 
@@ -139,6 +139,22 @@ describe("settings schema", () => {
 
     // Once seeded, deleting the bundled pack stays deleted.
     expect(decode({ jailbreaks: { autoApply: true, packs: [], seeded: 1 } }).jailbreaks.packs).toEqual([])
+  })
+
+  test("renames the bundled pack without touching saved text or the switch", () => {
+    const renamed = decode({
+      jailbreaks: {
+        autoApply: false,
+        active: DefaultJailbreak.id,
+        packs: [{ id: DefaultJailbreak.id, name: "Focus", content: "my edited sheet" }],
+        seeded: 1,
+      },
+    })
+
+    expect(renamed.jailbreaks.packs).toEqual([
+      { id: DefaultJailbreak.id, name: DefaultJailbreak.name, content: "my edited sheet" },
+    ])
+    expect(renamed.jailbreaks.autoApply).toBe(false)
   })
 
   test("defaults invalid preferences locally while retaining valid siblings", () => {

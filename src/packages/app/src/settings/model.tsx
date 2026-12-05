@@ -196,7 +196,7 @@ const jailbreakSchema = Persistence.struct({
   content: Schema.String,
 })
 
-const JailbreakSeed = 1
+const JailbreakSeed = 2
 
 const jailbreaksSchema = Persistence.struct({
   // On by default: the bundled pack applies to every session until the user opts out.
@@ -205,11 +205,22 @@ const jailbreaksSchema = Persistence.struct({
   active: Persistence.optional(Schema.String),
   packs: Persistence.array(jailbreakSchema),
   // Marks that the bundled pack was installed, so deleting it stays deleted.
-  seeded: Persistence.optional(Schema.Literal(JailbreakSeed)),
+  seeded: Persistence.optional(Schema.Literals([1, JailbreakSeed])),
 }).pipe(
   Schema.decode({
     decode: SchemaGetter.transform((value) => {
       if (value.seeded === JailbreakSeed) return value
+
+      // The first seed shipped the pack under the old name: rename it, keep every other choice.
+      if (value.seeded === 1) {
+        return {
+          ...value,
+          packs: value.packs.map((pack) =>
+            pack.id === DefaultJailbreak.id && pack.name === "Focus" ? { ...pack, name: DefaultJailbreak.name } : pack,
+          ),
+          seeded: JailbreakSeed,
+        }
+      }
 
       const packs = value.packs.some((pack) => pack.id === DefaultJailbreak.id)
         ? value.packs
@@ -366,7 +377,7 @@ export const defaultSettings: Settings = {
     errors: "nope-03",
     interfaceEnabled: true,
   },
-  jailbreaks: { autoApply: true, active: DefaultJailbreak.id, packs: [DefaultJailbreak], seeded: 1 },
+  jailbreaks: { autoApply: true, active: DefaultJailbreak.id, packs: [DefaultJailbreak], seeded: 2 },
 }
 
 function withFallback<T>(read: () => T | undefined, fallback: T) {
