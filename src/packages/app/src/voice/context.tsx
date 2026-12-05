@@ -3,6 +3,7 @@ import { useLocation, useNavigate } from "@solidjs/router"
 import { createMemo, createSignal, onCleanup, untrack } from "solid-js"
 import type { SessionInfo } from "@opencode/client/promise"
 import { usePlatform } from "@/runtime/platform/platform"
+import { useSettings } from "@/settings/model"
 import type { ServerCtx } from "@/runtime/server/runtime"
 import type { ServerConnection } from "@/runtime/server/registry"
 import { sessionHref } from "@/shell/routes/session"
@@ -24,6 +25,7 @@ export const { provider: VoiceProvider, use: useVoice } = createSimpleContext({
     const navigate = useNavigate()
     const location = useLocation()
     const tabs = useTabs()
+    const settings = useSettings()
 
     const [call, setCall] = createSignal(createVoiceCallState<ServerCtx>())
     const view = createMemo(() => voiceCallView(call()))
@@ -85,6 +87,7 @@ export const { provider: VoiceProvider, use: useVoice } = createSimpleContext({
           session ??= createVoiceCall({
             ctx: effect.ctx,
             platform,
+            jailbreak: () => (settings.jailbreaks.autoApply() ? settings.jailbreaks.active()?.content : undefined),
             open: async (next, signal) => {
               const href = sessionHref(effect.server, next.id)
 

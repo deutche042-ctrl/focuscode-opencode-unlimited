@@ -3,11 +3,13 @@ import { createEffect, createMemo } from "solid-js"
 import { createMediaQuery } from "@solid-primitives/media"
 import { Effect, Option, Predicate, Schema, SchemaGetter } from "effect"
 import { createSimpleContext } from "@opencode/ui/context"
+import { uuid } from "@opencode/util/uuid"
 import { setNewIcons } from "@opencode/ui/icon"
 import { timelinePresets, type TimelineCategory, type TimelineDetail } from "@opencode/session-ui/timeline/detail"
 import { persisted } from "@/runtime/persistence/storage"
 import { Persistence } from "@/runtime/persistence/schema"
 import { ScopedKey, type ServerScope } from "@/runtime/server/scope"
+import { DefaultJailbreak } from "@/jailbreaks/default-pack"
 
 export type Settings = typeof settingsSchema.Type
 
@@ -28,6 +30,8 @@ export type ReduceMotion = Settings["appearance"]["reduceMotion"]
 export type NotificationSettings = Settings["notifications"]
 
 export type SoundSettings = Settings["sounds"]
+
+export type Jailbreak = Settings["jailbreaks"]["packs"][number]
 
 // Names a project for per-project settings: project IDs are only unique within one server.
 export function projectSettingsKey(scope: ServerScope, projectID: string | undefined) {
@@ -186,6 +190,40 @@ const soundsSchema = Persistence.struct({
   interfaceEnabled: Schema.optional(Schema.Boolean),
 })
 
+const jailbreakSchema = Persistence.struct({
+  id: Schema.String,
+  name: Schema.String,
+  content: Schema.String,
+})
+
+const JailbreakSeed = 1
+
+const jailbreaksSchema = Persistence.struct({
+  // On by default: the bundled pack applies to every session until the user opts out.
+  autoApply: Schema.Boolean,
+  // The pack applied to sessions; undefined applies nothing.
+  active: Persistence.optional(Schema.String),
+  packs: Persistence.array(jailbreakSchema),
+  // Marks that the bundled pack was installed, so deleting it stays deleted.
+  seeded: Persistence.optional(Schema.Literal(JailbreakSeed)),
+}).pipe(
+  Schema.decode({
+    decode: SchemaGetter.transform((value) => {
+      if (value.seeded === JailbreakSeed) return value
+
+      const packs = value.packs.some((pack) => pack.id === DefaultJailbreak.id)
+        ? value.packs
+        : [DefaultJailbreak, ...value.packs]
+
+      const active = packs.some((pack) => pack.id === value.active) ? value.active : DefaultJailbreak.id
+
+      // Documents saved before the bundled pack existed get it once, next to their own packs.
+      return { ...value, autoApply: true, active, packs, seeded: JailbreakSeed }
+    }),
+    encode: SchemaGetter.passthrough(),
+  }),
+)
+
 export const settingsSchema = Persistence.struct({
   general: generalSchema,
   // Owned by the details plugin, which copies it out once; kept so settings rewrites cannot drop it first.
@@ -198,6 +236,7 @@ export const settingsSchema = Persistence.struct({
   workspaces: workspacesSchema,
   notifications: notificationsSchema,
   sounds: soundsSchema,
+  jailbreaks: jailbreaksSchema,
 })
 
 function storedTimelineCategory(category: TimelineCategory) {
@@ -327,6 +366,7 @@ export const defaultSettings: Settings = {
     errors: "nope-03",
     interfaceEnabled: true,
   },
+  jailbreaks: { autoApply: true, active: DefaultJailbreak.id, packs: [DefaultJailbreak], seeded: 1 },
 }
 
 function withFallback<T>(read: () => T | undefined, fallback: T) {
@@ -602,6 +642,69 @@ export const { use: useSettings, provider: SettingsProvider } = createSimpleCont
         ),
         setInterfaceEnabled(value: boolean) {
           setStore("sounds", "interfaceEnabled", value)
+        },
+      },
+      jailbreaks: {
+        autoApply: withFallback(() => store.jailbreaks?.autoApply, defaultSettings.jailbreaks.autoApply),
+        setAutoApply(value: boolean) {
+          setStore("jailbreaks", "autoApply", value)
+        },
+        packs: (): ReadonlyArray<Jailbreak> => store.jailbreaks?.packs ?? [],
+        // The selected pack, which must still exist; a deleted pack leaves nothing selected.
+        activeID: () => {
+          const id = store.jailbreaks?.active
+
+          return id && store.jailbreaks?.packs?.some((pack) => pack.id === id) ? id : undefined
+        },
+        active: () => {
+          const id = store.jailbreaks?.active
+
+          return id ? store.jailbreaks?.packs?.find((pack) => pack.id === id) : undefined
+        },
+        setActive(id: string | undefined) {
+          setStore(
+            "jailbreaks",
+            produce((draft) => {
+              if (id) draft.active = id
+              else delete draft.active
+            }),
+          )
+        },
+        add(input: { name: string; content: string }) {
+          const id = uuid()
+          setStore(
+            "jailbreaks",
+            produce((draft) => {
+              draft.packs.push({ id, name: input.name, content: input.content })
+              // The first saved pack becomes the applied one, so turning auto-apply on does something.
+              draft.active ??= id
+            }),
+          )
+
+          return id
+        },
+        update(id: string, input: { name: string; content: string }) {
+          setStore(
+            "jailbreaks",
+            produce((draft) => {
+              const pack = draft.packs.find((item) => item.id === id)
+
+              if (!pack) return
+              pack.name = input.name
+              pack.content = input.content
+            }),
+          )
+        },
+        remove(id: string) {
+          setStore(
+            "jailbreaks",
+            produce((draft) => {
+              draft.packs = draft.packs.filter((pack) => pack.id !== id)
+
+              // Selection falls to the next remaining pack instead of leaving a dangling id.
+              if (draft.active === id) draft.active = draft.packs[0]?.id
+            }),
+          )
         },
       },
     }

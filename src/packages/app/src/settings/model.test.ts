@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { Schema } from "effect"
 import { timelinePresets } from "@opencode/session-ui/timeline/detail"
 import { Persistence } from "@/runtime/persistence/schema"
+import { DefaultJailbreak } from "@/jailbreaks/default-pack"
 import {
   settingsSchema,
   settingsPersistence,
@@ -125,7 +126,19 @@ describe("settings schema", () => {
         errors: "nope-03",
         interfaceEnabled: true,
       },
+      jailbreaks: { autoApply: true, active: DefaultJailbreak.id, packs: [DefaultJailbreak], seeded: 1 },
     })
+  })
+
+  test("installs the bundled pack once into settings saved before it existed", () => {
+    const seeded = decode({ jailbreaks: { autoApply: false, packs: [] } })
+
+    expect(seeded.jailbreaks.autoApply).toBe(true)
+    expect(seeded.jailbreaks.active).toBe(DefaultJailbreak.id)
+    expect(seeded.jailbreaks.packs).toEqual([DefaultJailbreak])
+
+    // Once seeded, deleting the bundled pack stays deleted.
+    expect(decode({ jailbreaks: { autoApply: true, packs: [], seeded: 1 } }).jailbreaks.packs).toEqual([])
   })
 
   test("defaults invalid preferences locally while retaining valid siblings", () => {

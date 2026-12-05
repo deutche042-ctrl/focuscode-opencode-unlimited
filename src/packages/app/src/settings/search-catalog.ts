@@ -22,6 +22,12 @@ export const clientSettings: Entry<SettingsRootTab>[] = [
   { tab: "shortcuts", label: "settings.shortcuts.title", keywords: "keybind keyboard hotkey" },
   { tab: "about", label: "settings.tab.about", keywords: "version license credits" },
   { tab: "experimental", label: "settings.tab.experimental", keywords: "experiments preview beta" },
+  {
+    tab: "jailbreaks",
+    label: "settings.jailbreaks.title",
+    description: "settings.jailbreaks.description",
+    keywords: "jailbreak prompt instructions system context inject packs",
+  },
   { tab: "general", label: "settings.general.row.language.title", target: "settings-language" },
   {
     tab: "general",

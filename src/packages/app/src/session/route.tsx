@@ -19,6 +19,7 @@ import { useData, useServer } from "@/runtime/server/current"
 import { ServerConnection } from "@/runtime/server/registry"
 import { useSettingsCommand } from "@/settings/command"
 import { useSettings } from "@/settings/model"
+import { JailbreakAutoApply } from "@/jailbreaks/auto-apply"
 import { SessionUIProvider } from "@/shell/routes/session-ui-provider"
 import { useTabs, type PendingSession } from "@/shell/tabs/tabs"
 import { requireServerKey } from "@/shell/routes/session"
@@ -102,6 +103,7 @@ export function TargetSessionRouteContent() {
               {/* Not keyed: the session providers stay mounted while tabs switch between resolved sessions. */}
               <Match when={view().type === "ready"}>
                 <LocationProvider directory={directory()}>
+                  <JailbreakAutoApply sessionID={params.id} />
                   <SessionUIProvider directory={directory()} server={server.key}>
                     <TargetSessionPage />
                   </SessionUIProvider>

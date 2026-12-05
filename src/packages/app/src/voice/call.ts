@@ -40,6 +40,8 @@ export function createVoiceCall(input: {
   open: (session: SessionInfo, signal: AbortSignal) => Promise<void>
   /** Session IDs with an open tab. */
   tabs: () => string[]
+  /** Selected injected prompt for a session this call creates. */
+  jailbreak?: () => string | undefined
   call: () => VoiceCallState<ServerCtx>
   dispatch: (event: VoiceCallEvent<ServerCtx>) => void
 }) {
@@ -47,7 +49,7 @@ export function createVoiceCall(input: {
   let gates = INITIAL_VOICE_GATE_STATE
   // Reused by every meter tick, so a quiet tick allocates nothing.
   const speech = { type: "speech" as const, user: false, assistant: false, now: 0 }
-  const tools = new VoiceTools(input.ctx, { open: input.open, tabs: input.tabs })
+  const tools = new VoiceTools(input.ctx, { open: input.open, tabs: input.tabs, jailbreak: input.jailbreak })
 
   // The attempt's transport, from the start of its join until it drops or the call ends.
   let connection: { attempt: number; transport: VoiceTransport } | undefined

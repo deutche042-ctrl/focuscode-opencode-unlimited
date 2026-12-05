@@ -14,6 +14,8 @@ import { useTabs } from "@/shell/tabs/tabs"
 import { useWorkspaceLocation } from "@/workspaces/location"
 import { createWorktree } from "@/workspaces/create"
 import { showToast } from "@/shell/notifications/toast"
+import { useSettings } from "@/settings/model"
+import { syncJailbreak } from "@/jailbreaks/sync"
 import type { DraftMcpControls } from "./mcp"
 import {
   createNewSessionStartState,
@@ -86,6 +88,7 @@ export function createNewSessionComposerAdapter(props: {
   const tabs = useTabs()
   const location = useWorkspaceLocation()
   const language = useLanguage()
+  const settings = useSettings()
   const model = createComposerModelSelection({ agent: () => local.agent.current() })
   const controls = createComposerControls({ model })
 
@@ -166,7 +169,17 @@ export function createNewSessionComposerAdapter(props: {
                     location: { directory: effect.directory },
                   })
                   .request.then(
-                    () => ({ type: "session.created", attempt }) as const,
+                    async () => {
+                      // Written before the first prompt is promoted, so the session's first model
+                      // call already carries the injected prompt.
+                      await syncJailbreak(
+                        serverSDK.api,
+                        effect.sessionID,
+                        settings.jailbreaks.autoApply() ? settings.jailbreaks.active()?.content : undefined,
+                      )
+
+                      return { type: "session.created", attempt } as const
+                    },
                     (error) => ({ type: "session.failed", attempt, message: errorMessage(language, error) }) as const,
                   ),
               )

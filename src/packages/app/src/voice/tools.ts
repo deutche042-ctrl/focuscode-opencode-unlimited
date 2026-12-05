@@ -7,6 +7,7 @@ import type { HeardReply } from "./reply-machine"
 import { messageExcerpts } from "./messages"
 import { formatHandoff, headerLapse } from "./handoff"
 import { folder, matchModels, SessionSearch } from "./search"
+import { syncJailbreak } from "@/jailbreaks/sync"
 
 type Request = { id: string; sessionID: string; transcript: string[] }
 
@@ -23,6 +24,8 @@ export class VoiceTools {
       open: (session: SessionInfo, signal: AbortSignal) => Promise<void>
       /** Session IDs with an open tab. */
       tabs: () => string[]
+      /** Selected injected prompt for a session this call creates. */
+      jailbreak?: () => string | undefined
     },
   ) {}
 
@@ -153,6 +156,9 @@ export class VoiceTools {
       })
 
       await created.request
+
+      const jailbreak = this.screen.jailbreak?.()
+      if (jailbreak) await syncJailbreak(api, created.id, jailbreak)
 
       return { session_id: created.id }
     }

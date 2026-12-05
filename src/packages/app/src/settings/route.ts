@@ -12,6 +12,7 @@ export type SettingsRootTab =
   | "extensions"
   | "servers"
   | "experimental"
+  | "jailbreaks"
   | "about"
 
 declare const pluginTab: unique symbol
@@ -57,6 +58,7 @@ const rootTabs: Record<SettingsRootTab, true> = {
   extensions: true,
   servers: true,
   experimental: true,
+  jailbreaks: true,
   about: true,
 }
 
