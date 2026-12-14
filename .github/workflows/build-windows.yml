@@ -1,0 +1,78 @@
+name: Build Windows Desktop
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+permissions:
+  contents: read
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      HUSKY: '0'
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install dependencies
+        working-directory: src
+        shell: cmd
+        run: |
+          call bun install
+          if errorlevel 1 exit /b %errorlevel%
+      - name: Build bundled CLI
+        working-directory: src
+        shell: cmd
+        run: |
+          set "OPENCODE_CHANNEL=latest"
+          set "OPENCODE_TARGET=windows-x64-baseline"
+          for /f "delims=" %%v in ('bun -e "console.log(require('./package.json').version)"') do set "OPENCODE_VERSION=%%v"
+          echo Version %OPENCODE_VERSION%
+          call bun run --cwd packages/cli build --skip-install
+          if errorlevel 1 exit /b %errorlevel%
+      - name: Build desktop app
+        working-directory: src
+        shell: cmd
+        run: |
+          set "OPENCODE_CHANNEL=prod"
+          set "OPENCODE_TARGET="
+          for /f "delims=" %%v in ('bun -e "console.log(require('./package.json').version)"') do set "OPENCODE_VERSION=%%v"
+          call bun run --cwd packages/desktop build
+          if errorlevel 1 exit /b %errorlevel%
+      - name: Pack desktop app
+        working-directory: src
+        shell: cmd
+        run: |
+          set "OPENCODE_CHANNEL=prod"
+          set "OPENCODE_TARGET="
+          for /f "delims=" %%v in ('bun -e "console.log(require('./package.json').version)"') do set "OPENCODE_VERSION=%%v"
+          call bun run --cwd packages/desktop pack
+          if errorlevel 1 exit /b %errorlevel%
+          if not exist "dist\desktop\app" (echo Packaging finished without a build to copy. & exit /b 1)
+      - name: Stage build output
+        shell: cmd
+        run: |
+          mkdir build
+          xcopy "src\dist\desktop\app\*" "build\" /E /I /H /Y
+          if errorlevel 1 exit /b %errorlevel%
+          dir build\*.exe
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FocusCode-windows-x64
+          path: build
+          if-no-files-found: error
+          retention-days: 90
